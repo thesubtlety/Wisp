@@ -50,6 +50,9 @@ tauri-build = { version = "2", features = [] }
 # tray-icon: the macOS menu bar icon (start/stop, meeting status).
 # macos-private-api: the transparent push-to-talk indicator overlay (paired with app.macOSPrivateApi).
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+# One running copy at a time: a second launch brings the running window forward and exits. Two
+# copies would each answer the dictation hotkey (pasting twice) and write the same data folder.
+tauri-plugin-single-instance = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 # Global push-to-talk hotkey for dictation (fires on key press AND release).

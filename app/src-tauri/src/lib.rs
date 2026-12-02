@@ -4420,6 +4420,12 @@ fn frontend_ready(window: tauri::WebviewWindow) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Registered first: a second launch exits here, before any other plugin or the setup hook
+        // runs, so it never registers the dictation hotkey or opens the data folder. The copy that
+        // is already running shows its window instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(dictation::shortcut_plugin())
