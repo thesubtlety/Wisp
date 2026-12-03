@@ -1,0 +1,33 @@
+/* Colour and font tokens shared by the main page and the floating meeting offer banner. Light is
+   the default; <html data-theme="dark"> switches to the dark palette. */
+:root {
+  --bg: #f7f4ee;
+  --surface: #fdfcfa;
+  --surface-active: #f7ece6;
+  --text: #1a1915;
+  --muted: #78736a;
+  --border: #e8e2d5;
+  --border-strong: #ddd5c4;
+  --accent: #c96442;
+  --accent-hover: #b5573a;
+  --stop: #b0463a;
+  --live: #5f8c6a;
+  --font-sans: "Geist Variable", system-ui, -apple-system, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+}
+
+/* Dark theme — a warm espresso palette that mirrors the light paper theme. Only the colour
+   tokens change; every surface already reads from these vars, so the whole UI follows. */
+:root[data-theme="dark"] {
+  --bg: #1a1714;
+  --surface: #221e19;
+  --surface-active: #2e2820;
+  --text: #efe9df;
+  --muted: #9b9388;
+  --border: #322d26;
+  --border-strong: #423b32;
+  --accent: #d4734f;
+  --accent-hover: #e08a66;
+  --stop: #d35f4f;
+  --live: #7faa88;
+}

@@ -1,7 +1,7 @@
 //! Meeting detection shell (macOS 14.2+): every couple of seconds, read which apps run microphone
 //! input, classify them, and feed [`wisp_core::meeting::MeetingDetector`]. Its events become a UI
-//! event (the in-app banner), a tray status, and a system notification. Nothing here ever starts
-//! or stops recording; the page asks the user first.
+//! event and a tray status. The page turns the event into an offer, which shows in a floating
+//! banner ([`offer`]). Nothing here ever starts or stops recording; the user is asked first.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -11,6 +11,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use wisp_core::meeting::{Confidence, DetectedMeeting, MeetingEvent};
 
+pub(crate) mod offer;
 #[cfg(target_os = "macos")]
 mod probe;
 
@@ -172,46 +173,13 @@ fn on_event(app: &AppHandle, event: MeetingEvent) {
     match event {
         MeetingEvent::Detected(m) => {
             let _ = app.emit(DETECTED_EVENT, MeetingDto::from(&m));
-            notify(app, "Meeting detected", &detected_body(&m));
         }
         MeetingEvent::Ended(m) => {
             let _ = app.emit(ENDED_EVENT, MeetingDto::from(&m));
-            notify(
-                app,
-                "Meeting ended",
-                &format!("{} released the microphone. Stop transcribing?", m.label()),
-            );
         }
         MeetingEvent::Gone => {
             let _ = app.emit(GONE_EVENT, ());
         }
-    }
-}
-
-fn detected_body(m: &DetectedMeeting) -> String {
-    let who = match (&m.service, m.confidence) {
-        (Some(service), _) => format!("{} ({service})", m.app),
-        (None, Confidence::Low) => format!("A browser ({})", m.app),
-        (None, Confidence::High) => m.app.clone(),
-    };
-    format!("{who} is using the microphone. Open Wisp to start transcribing.")
-}
-
-/// Posts a system notification. Clicking it brings Wisp forward (the OS activates the sender).
-fn notify(app: &AppHandle, title: &str, body: &str) {
-    use tauri_plugin_notification::{NotificationExt, PermissionState};
-    let notifications = app.notification();
-    if !matches!(
-        notifications.permission_state(),
-        Ok(PermissionState::Granted)
-    ) && !matches!(
-        notifications.request_permission(),
-        Ok(PermissionState::Granted)
-    ) {
-        return;
-    }
-    if let Err(e) = notifications.builder().title(title).body(body).show() {
-        eprintln!("wisp: meeting notification failed: {e}");
     }
 }
 
@@ -225,24 +193,5 @@ mod tests {
         assert_eq!(DETECTED_EVENT, "meeting://detected");
         assert_eq!(ENDED_EVENT, "meeting://ended");
         assert_eq!(GONE_EVENT, "meeting://gone");
-    }
-
-    #[test]
-    fn notification_names_the_app_and_service() {
-        let meet = DetectedMeeting {
-            app: "Chrome".to_owned(),
-            service: Some("Google Meet".to_owned()),
-            confidence: Confidence::High,
-        };
-        assert_eq!(
-            detected_body(&meet),
-            "Chrome (Google Meet) is using the microphone. Open Wisp to start transcribing."
-        );
-        let low = DetectedMeeting {
-            service: None,
-            confidence: Confidence::Low,
-            ..meet
-        };
-        assert!(detected_body(&low).starts_with("A browser (Chrome)"));
     }
 }

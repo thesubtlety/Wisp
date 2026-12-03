@@ -91,10 +91,9 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         ID_TOGGLE => {
             if app.state::<TrayState>().recording.load(Ordering::SeqCst) {
-                let _ = app.emit(STOP_EVENT, ());
+                request_stop(app);
             } else {
-                show_main_window(app);
-                let _ = app.emit(START_EVENT, ());
+                request_start(app);
             }
         }
         ID_CAPTURE => {
@@ -104,6 +103,18 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         ID_QUIT => app.exit(0),
         _ => {}
     }
+}
+
+/// Starts a live session the way the Start item does: bring the window forward, then ask the page.
+/// The meeting offer banner uses it too.
+pub(crate) fn request_start(app: &AppHandle) {
+    show_main_window(app);
+    let _ = app.emit(START_EVENT, ());
+}
+
+/// Asks the page to stop the live session.
+pub(crate) fn request_stop(app: &AppHandle) {
+    let _ = app.emit(STOP_EVENT, ());
 }
 
 /// Shows, unminimizes, and focuses the main window.

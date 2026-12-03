@@ -9,6 +9,7 @@
 pub mod aec;
 pub mod align;
 pub mod audio;
+pub mod banner;
 pub mod channel;
 pub mod cloud;
 pub mod config;

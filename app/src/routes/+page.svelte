@@ -1,6 +1,7 @@
 <script lang="ts">
   import "@fontsource-variable/geist";
   import "@fontsource-variable/geist-mono";
+  import "$lib/theme.css";
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -918,6 +919,22 @@
     invoke("set_tray_recording", { recording }).catch(() => {});
     if (meetingOffer && (meetingOffer.kind === "detected") === recording) meetingOffer = null;
   });
+  // The offer shows in a floating banner above every app (its own small window), not in this one.
+  // This page decides when an offer exists and sends it, already translated and with the current
+  // theme. The answer comes back as tray://start or tray://stop, or as meeting-offer://dismissed.
+  $effect(() => {
+    const offer = meetingOffer;
+    const detected = offer?.kind === "detected";
+    const view = offer && {
+      kind: offer.kind,
+      text: meetingOfferText(offer),
+      accept: detected ? i18n.t.meeting.start : i18n.t.meeting.stop,
+      dismiss: detected ? i18n.t.meeting.notNow : i18n.t.meeting.keepGoing,
+      theme,
+      lang: i18n.locale,
+    };
+    invoke("set_meeting_offer", { offer: view }).catch(() => {});
+  });
   function startFromOffer() {
     meetingOffer = null;
     if (running || starting) return;
@@ -943,6 +960,9 @@
       }),
       listen("meeting://gone", () => {
         if (meetingOffer?.kind === "detected") meetingOffer = null;
+      }),
+      listen("meeting-offer://dismissed", () => {
+        meetingOffer = null;
       }),
     ];
     return () => listeners.forEach((l) => l.then((unlisten) => unlisten()));
@@ -2022,23 +2042,6 @@
     bind:detectMeetings
     {detectMeetingsSupported}
   />
-
-  {#if meetingOffer}
-    <div class="meeting-offer-wrap">
-      <div class="notice meeting-offer" role="status" transition:fly={{ y: -8, duration: 150 }}>
-        <span class="notice-text"><strong>{meetingOfferText(meetingOffer)}</strong></span>
-        <span class="notice-actions">
-          {#if meetingOffer.kind === "detected"}
-            <button class="btn outline sm" onclick={startFromOffer} disabled={starting}>{i18n.t.meeting.start}</button>
-            <button class="btn ghost sm" onclick={() => (meetingOffer = null)}>{i18n.t.meeting.notNow}</button>
-          {:else}
-            <button class="btn outline sm" onclick={stopFromOffer} disabled={stopping}>{i18n.t.meeting.stop}</button>
-            <button class="btn ghost sm" onclick={() => (meetingOffer = null)}>{i18n.t.meeting.keepGoing}</button>
-          {/if}
-        </span>
-      </div>
-    </div>
-  {/if}
 
   <div class="workspace" class:is-hidden={mode === "library" || mode === "projects"}>
 
@@ -3239,37 +3242,8 @@
     user-select: none;
   }
 
-  :global(:root) {
-    --bg: #f7f4ee;
-    --surface: #fdfcfa;
-    --surface-active: #f7ece6;
-    --text: #1a1915;
-    --muted: #78736a;
-    --border: #e8e2d5;
-    --border-strong: #ddd5c4;
-    --accent: #c96442;
-    --accent-hover: #b5573a;
-    --stop: #b0463a;
-    --live: #5f8c6a;
-    --font-sans: "Geist Variable", system-ui, -apple-system, sans-serif;
-    --font-mono: "Geist Mono Variable", ui-monospace, monospace;
-  }
-
-  /* Dark theme — a warm espresso palette that mirrors the light paper theme. Only the colour
-     tokens change; every surface already reads from these vars, so the whole UI follows. */
-  :global(:root[data-theme="dark"]) {
-    --bg: #1a1714;
-    --surface: #221e19;
-    --surface-active: #2e2820;
-    --text: #efe9df;
-    --muted: #9b9388;
-    --border: #322d26;
-    --border-strong: #423b32;
-    --accent: #d4734f;
-    --accent-hover: #e08a66;
-    --stop: #d35f4f;
-    --live: #7faa88;
-  }
+  /* The colour and font tokens (--bg, --text, --accent, …) live in $lib/theme.css, shared with
+     the floating meeting offer banner. */
 
   :global(body) {
     margin: 0;
@@ -4595,26 +4569,6 @@
     padding: 9px 12px;
     font-size: 13px;
     line-height: 1.45;
-  }
-
-  /* The meeting-detection offer floats over whichever view is open. */
-  .meeting-offer-wrap {
-    position: fixed;
-    top: 12px;
-    left: 0;
-    right: 0;
-    z-index: 60;
-    display: flex;
-    justify-content: center;
-    padding: 0 16px;
-    pointer-events: none;
-  }
-
-  .meeting-offer {
-    pointer-events: auto;
-    max-width: 620px;
-    background: var(--bg);
-    box-shadow: 0 6px 24px rgb(0 0 0 / 0.14);
   }
 
   .notice-text {

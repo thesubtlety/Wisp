@@ -194,7 +194,6 @@ Grab the latest build from **[Releases](https://github.com/ppXD/Wisp/releases)**
    - **Microphone**
    - **Screen Recording** (meeting audio and meeting detection). Quit and reopen after you grant it.
    - **Accessibility**, for dictation paste
-   - **Notifications**
 6. Download a model when the app asks (Parakeet v3 is the default). For AI, log in to `codex` or `claude` in a terminal. For a local model, add it in Settings › AI models (for example Ollama at `http://127.0.0.1:11434/v1`) and select it in Settings › Storage › Reasoning.
 
 With the **Wisp Local Dev** certificate in place (step 3), rebuilds keep their permission grants, since the signature stays stable. Without it, an ad-hoc build resets the grants whenever the binary changes. `npm run tauri dev` is best for UI work.

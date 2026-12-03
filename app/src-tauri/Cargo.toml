@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "2.0.1"
+version = "2.0.2"
 description = "Wisp — local real-time meeting transcription"
 authors = ["Mars.P <marsxxd@outlook.com>"]
 edition = "2021"
@@ -57,8 +57,6 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 # Global push-to-talk hotkey for dictation (fires on key press AND release).
 tauri-plugin-global-shortcut = "2"
-# The "meeting detected" / "meeting ended" system notifications.
-tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Read and validate a user-selected ONNX graph plus its sherpa-onnx `model_type` metadata before
@@ -94,6 +92,27 @@ wisp-engine-sherpa = { path = "../../crates/wisp-engine-sherpa", default-feature
 # to mic-only + the cross-platform sherpa engines until their own impls are added.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+# Typed AppKit calls for the meeting offer banner's panel (create it, place it on the screen in
+# use). Tauri already builds both crates; only the parts used are turned on.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSPanel",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSGeometry",
+    "objc2-core-foundation",
+] }
 # Reading total physical memory (sysctl hw.memsize) to recommend a machine-appropriate model.
 libc = "0.2"
 wisp-screencapture = { path = "../../crates/wisp-screencapture" }

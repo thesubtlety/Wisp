@@ -4429,9 +4429,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(dictation::shortcut_plugin())
-        .plugin(tauri_plugin_notification::init())
         .manage(tray::TrayState::default())
         .manage(meeting::MeetingState::default())
+        .manage(meeting::offer::OfferState::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let active_model_path = data_dir.join("active-model");
@@ -4583,6 +4583,8 @@ pub fn run() {
             tray::build(app)?;
             // Build the push-to-talk indicator overlay and restore the saved hotkey/on-off state.
             dictation::init(app.handle(), &dictation_settings);
+            // Build the floating banner that shows the "meeting detected" offer over other apps.
+            meeting::offer::init(app.handle());
             meeting::spawn_poller(app.handle());
 
             // Restore the persisted embedding model in the background — loading may download and be
@@ -4762,7 +4764,11 @@ pub fn run() {
             frontend_ready,
             tray::set_tray_recording,
             copy_to_clipboard,
-            meeting::set_meeting_detection
+            meeting::set_meeting_detection,
+            meeting::offer::set_meeting_offer,
+            meeting::offer::meeting_offer_current,
+            meeting::offer::meeting_offer_fit,
+            meeting::offer::meeting_offer_answer
         ])
         // On macOS, closing the window hides it: Wisp stays in the menu bar (for meeting detection
         // and a running session) until Quit.
