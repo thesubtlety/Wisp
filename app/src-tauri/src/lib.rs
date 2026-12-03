@@ -4581,6 +4581,8 @@ pub fn run() {
 
             audit::spawn_writer(app.handle());
             tray::build(app)?;
+            // Bring the main window to the desktop in use, instead of switching to the window's.
+            tray::follow_active_desktop(app.handle());
             // Build the push-to-talk indicator overlay and restore the saved hotkey/on-off state.
             dictation::init(app.handle(), &dictation_settings);
             // Build the floating banner that shows the "meeting detected" offer over other apps.

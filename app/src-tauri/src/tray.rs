@@ -117,7 +117,8 @@ pub(crate) fn request_stop(app: &AppHandle) {
     let _ = app.emit(STOP_EVENT, ());
 }
 
-/// Shows, unminimizes, and focuses the main window.
+/// Shows, unminimizes, and focuses the main window. On macOS the window comes to the desktop in
+/// use (see [`follow_active_desktop`]).
 pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -125,6 +126,36 @@ pub(crate) fn show_main_window(app: &AppHandle) {
         let _ = window.set_focus();
     }
 }
+
+/// Makes the main window come to the desktop in use when it is brought forward. Without this,
+/// macOS switches to the desktop (Space) the window was left on, which takes the user away from
+/// the meeting they just chose to record. Set once at startup; the window keeps it. A window in
+/// full screen is a Space of its own, and macOS still switches to it.
+#[cfg(target_os = "macos")]
+pub(crate) fn follow_active_desktop(app: &AppHandle) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.with_webview(|webview| {
+        // SAFETY: `with_webview` runs this on the main thread and passes the live NSWindow that
+        // holds the web view.
+        let Some(ns_window) = (unsafe { webview.ns_window().cast::<NSWindow>().as_ref() }) else {
+            return;
+        };
+        let behavior = ns_window.collectionBehavior();
+        // AppKit refuses this flag on a window that is on all desktops.
+        if behavior.contains(NSWindowCollectionBehavior::CanJoinAllSpaces) {
+            return;
+        }
+        ns_window.setCollectionBehavior(behavior | NSWindowCollectionBehavior::MoveToActiveSpace);
+    });
+}
+
+/// Only macOS has desktops that a window is left behind on.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn follow_active_desktop(_app: &AppHandle) {}
 
 /// The page reports whether a live session is running, so the menu offers Start or Stop.
 #[tauri::command]
