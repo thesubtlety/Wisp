@@ -100,13 +100,17 @@ Do not repeat the action items in these sections.
 Use an empty list when a category has no supported content."#;
 
 /// Added to both instructions: the meeting belongs to the project of its "About You and this
-/// project" block. Items recorded before a mid-meeting project switch were written against the
-/// earlier project, so the model is told not to carry that project's name forward.
+/// project" block. The items of a meeting that was moved were written while another project was
+/// selected, and the live notes use that project's name for the meeting's own customer or work.
+/// The header names that project (see [`header`]), and the model is told the name is wrong here.
 const INSTRUCTIONS_PROJECT: &str =
     " If the context has \"About You and this project\", the meeting \
-belongs to the project it names: summarize for that project. Where the items or transcript name a \
-different project, organization or customer, the meeting was moved while it ran; do not carry \
-that name into the summary.";
+belongs to the project it names: summarize for that project. If the header has a \"Recorded under \
+another project\" line, the items were written while that project was selected, and the meeting \
+was moved afterwards: \"Filed under\" says where it is now. The items can use that project's \
+name for this meeting's own customer, team or work. That name is wrong for this meeting: do not \
+write it in the summary. Use a name that the rest of the context supports, or a neutral term \
+such as \"the customer\".";
 
 /// What the summary says about the meeting itself.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +123,12 @@ pub struct SummaryMeta {
     /// meeting is saved under. It anchors the summary on that project, not on one the meeting
     /// started in.
     pub about: Option<String>,
+    /// The name of the project the meeting is filed under now, if any.
+    pub project: Option<String>,
+    /// The names of the projects the meeting was under before and is not in now: ones selected
+    /// while it was recorded, or ones it was moved out of. The items can use such a name for the
+    /// meeting's own customer or work. Empty for a meeting that stayed where it was recorded.
+    pub earlier_projects: Vec<String>,
 }
 
 /// The context for a summary call, and whether it had to use the transcript.
@@ -214,6 +224,22 @@ fn header(meta: &SummaryMeta, state: &MeetingState) -> String {
     }
     if !people.is_empty() {
         let _ = writeln!(out, "Participants: {}", people.join(", "));
+    }
+    // A meeting that was under another project says so, and where it is now. The instructions key
+    // on the second line.
+    if !meta.earlier_projects.is_empty() {
+        let now = meta.project.as_deref().map(one_line);
+        let _ = writeln!(
+            out,
+            "Filed under: {}",
+            now.as_deref().unwrap_or("no project")
+        );
+        let earlier: Vec<String> = meta.earlier_projects.iter().map(|p| one_line(p)).collect();
+        let _ = writeln!(
+            out,
+            "Recorded under another project: {}",
+            earlier.join(", ")
+        );
     }
     out
 }
@@ -501,6 +527,8 @@ mod tests {
             when: "Sept 26, 2026".into(),
             participants: vec!["You".into(), "Laurie".into()],
             about: None,
+            project: None,
+            earlier_projects: Vec::new(),
         }
     }
 
@@ -525,6 +553,84 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_meeting_names_the_project_it_was_recorded_under() {
+        let state = MeetingState::replay(
+            "m",
+            &[add(
+                0,
+                ItemKind::Fact,
+                "Initech has two offices",
+                None,
+                None,
+            )],
+        )
+        .unwrap();
+        // Recorded under Initech, now under no project.
+        let moved_out = SummaryMeta {
+            earlier_projects: vec!["Initech".into()],
+            ..meta()
+        };
+        assert_eq!(
+            summary_context(&moved_out, &state, &[]).text,
+            "Meeting: Acme scoping\nWhen: Sept 26, 2026\nParticipants: You, Laurie\n\
+             Filed under: no project\nRecorded under another project: Initech\n\
+             \nMeeting state:\n\
+             - [fact] Initech has two offices\n"
+        );
+        // Recorded under Initech, now under Globex.
+        let moved = SummaryMeta {
+            project: Some("Globex".into()),
+            earlier_projects: vec!["Initech".into()],
+            ..meta()
+        };
+        assert!(summary_context(&moved, &state, &[]).text.contains(
+            "Participants: You, Laurie\nFiled under: Globex\nRecorded under another project: Initech\n"
+        ));
+        // The transcript fallback carries the same header.
+        let from_transcript = summary_context(
+            &moved,
+            &MeetingState::replay("m", &[]).unwrap(),
+            &[line(0, "You", "hi")],
+        );
+        assert!(from_transcript
+            .text
+            .contains("Recorded under another project: Initech\n"));
+    }
+
+    #[test]
+    fn a_meeting_that_stayed_in_its_project_says_nothing_about_a_move() {
+        let state =
+            MeetingState::replay("m", &[add(0, ItemKind::Decision, "Use OIDC", None, None)])
+                .unwrap();
+        // Still in the project it was recorded under, or never under a project.
+        for meta in [
+            SummaryMeta {
+                project: Some("Acme".into()),
+                ..meta()
+            },
+            meta(),
+        ] {
+            let text = summary_context(&meta, &state, &[]).text;
+            assert!(!text.contains("Filed under"), "{text}");
+            assert!(!text.contains("Recorded under"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_instructions_say_what_to_do_with_an_earlier_projects_name() {
+        let state = MeetingState::replay("m", &[]).unwrap();
+        let ctx = summary_context(&meta(), &state, &[line(0, "You", "hello")]);
+        let plain = summary_request(&ctx, Duration::from_secs(1));
+        let with_sections =
+            summary_request_with_sections(&ctx, Duration::from_secs(1), &["Risks".into()]);
+        for instructions in [plain.instructions, with_sections.instructions] {
+            // The rule keys on the header line the context writes for a moved meeting.
+            assert!(instructions.contains("\"Recorded under another project\""));
+            assert!(instructions.contains("do not write it in the summary"));
+        }
+    }
+
+    #[test]
     fn the_instructions_make_the_saved_project_win_over_one_named_in_the_items() {
         let state = MeetingState::replay("m", &[]).unwrap();
         for transcript in [vec![], vec![line(0, "You", "hello")]] {
@@ -533,16 +639,14 @@ mod tests {
             assert!(request
                 .instructions
                 .contains("If the context has \"About You and this project\""));
-            assert!(request
-                .instructions
-                .contains("do not carry that name into the summary"));
+            assert!(request.instructions.contains("summarize for that project"));
         }
         let ctx = summary_context(&meta(), &state, &[]);
         let with_sections =
             summary_request_with_sections(&ctx, Duration::from_secs(1), &["Risks".into()]);
         assert!(with_sections
             .instructions
-            .contains("do not carry that name into the summary"));
+            .contains("summarize for that project"));
     }
 
     #[test]

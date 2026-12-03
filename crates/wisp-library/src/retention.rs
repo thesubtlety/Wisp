@@ -16,6 +16,14 @@ use crate::record::{Project, Source};
 use crate::store::{Library, SOURCE_CHUNK_CHARS};
 use crate::Result;
 
+/// A project a meeting has been under, as stored in `meeting.past_projects`: its id, and its name at
+/// the time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PastProject {
+    id: String,
+    name: String,
+}
+
 /// How long a meeting transcript is kept, by default.
 pub const DEFAULT_TRANSCRIPT_DAYS: u32 = 90;
 /// How long pasted text and app-managed copies are kept, by default.
@@ -267,13 +275,106 @@ impl Library {
     }
 
     /// Moves a meeting into `project_id`, or out of any project with `None`. Returns whether the
-    /// meeting exists.
+    /// meeting exists. A project the meeting moves out of joins its past projects (see
+    /// [`Library::add_past_projects`]).
     pub fn set_meeting_project(&self, meeting_id: &str, project_id: Option<&str>) -> Result<bool> {
+        // `IS NOT` also compares with NULL, so this finds a project only when the meeting leaves it.
+        let left: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT project_id FROM meeting
+                 WHERE id = ?1 AND project_id IS NOT NULL AND project_id IS NOT ?2",
+                rusqlite::params![meeting_id, project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         let n = self.conn.execute(
             "UPDATE meeting SET project_id = ?2 WHERE id = ?1",
             rusqlite::params![meeting_id, project_id],
         )?;
+        if let Some(left) = left {
+            self.add_past_projects(meeting_id, &[left])?;
+        }
         Ok(n > 0)
+    }
+
+    /// Notes that a meeting has been under these projects (by id): the ones selected while it was
+    /// recorded, or one it was moved out of. Each is kept with the name it has now, because the
+    /// meeting's items were written with that name in front of the model and can carry it. A
+    /// project noted before keeps the name it had then. Unknown projects are skipped. Does nothing
+    /// for an unknown meeting.
+    pub fn add_past_projects(&self, meeting_id: &str, project_ids: &[String]) -> Result<()> {
+        let Some(mut past) = self.read_past_projects(meeting_id)? else {
+            return Ok(());
+        };
+        let known = past.len();
+        for id in project_ids {
+            if past.iter().any(|p| &p.id == id) {
+                continue;
+            }
+            let name: Option<String> = self
+                .conn
+                .query_row("SELECT name FROM project WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            if let Some(name) = name {
+                past.push(PastProject {
+                    id: id.clone(),
+                    name,
+                });
+            }
+        }
+        if past.len() == known {
+            return Ok(());
+        }
+        let text = serde_json::to_string(&past).unwrap_or_else(|_| "[]".to_owned());
+        self.conn.execute(
+            "UPDATE meeting SET past_projects = ?2 WHERE id = ?1",
+            rusqlite::params![meeting_id, text],
+        )?;
+        Ok(())
+    }
+
+    /// The names of the projects a meeting has been under and is not in now, oldest first, as they
+    /// were named then (see [`Library::add_past_projects`]). The meeting's items can use such a
+    /// name for the meeting's own customer or work, which is wrong where the meeting is filed now.
+    /// A project that was only renamed is the same project, so it is not listed. Empty for an
+    /// unknown meeting.
+    pub fn earlier_projects(&self, meeting_id: &str) -> Result<Vec<String>> {
+        let Some(past) = self.read_past_projects(meeting_id)? else {
+            return Ok(Vec::new());
+        };
+        let current: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT p.id, p.name FROM meeting m JOIN project p ON p.id = m.project_id
+                 WHERE m.id = ?1",
+                [meeting_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let mut names: Vec<String> = Vec::new();
+        for project in past {
+            let is_current = current
+                .as_ref()
+                .is_some_and(|(id, name)| *id == project.id || *name == project.name);
+            if !is_current && !names.contains(&project.name) {
+                names.push(project.name);
+            }
+        }
+        Ok(names)
+    }
+
+    /// A meeting's past projects as stored; `None` for an unknown meeting.
+    fn read_past_projects(&self, meeting_id: &str) -> Result<Option<Vec<PastProject>>> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT past_projects FROM meeting WHERE id = ?1",
+                [meeting_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text.map(|t| serde_json::from_str(&t).unwrap_or_default()))
     }
 
     /// Adds a source to a project: stores it, chunks its text for search, and embeds the chunks when
@@ -724,6 +825,84 @@ mod tests {
         // A project that doesn't exist (say, deleted meanwhile) is refused, and the meeting stays put.
         assert!(lib.set_meeting_project("m1", Some("gone")).is_err());
         assert_eq!(lib.get_note("m1").unwrap().unwrap().0.project_id, None);
+    }
+
+    #[test]
+    fn a_meeting_remembers_the_projects_it_was_moved_out_of() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.save_note("m1", &MeetingMeta::default(), T0, &[seg(0, "hello")])
+            .unwrap();
+        lib.create_project("p1", "Acme", T0).unwrap();
+        lib.create_project("p2", "Globex", T0).unwrap();
+        assert!(lib.earlier_projects("m1").unwrap().is_empty());
+
+        // Filing a meeting that was under no project leaves nothing behind.
+        lib.set_meeting_project("m1", Some("p1")).unwrap();
+        assert!(lib.earlier_projects("m1").unwrap().is_empty());
+        // Filing it again under the same project is no move.
+        lib.set_meeting_project("m1", Some("p1")).unwrap();
+        assert!(lib.earlier_projects("m1").unwrap().is_empty());
+
+        lib.set_meeting_project("m1", Some("p2")).unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme"]);
+        lib.set_meeting_project("m1", None).unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme", "Globex"]);
+
+        // Back in a project it was under: that one is its project again, not an earlier one.
+        lib.set_meeting_project("m1", Some("p1")).unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Globex"]);
+
+        // A refused move changes nothing.
+        assert!(lib.set_meeting_project("m1", Some("gone")).is_err());
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Globex"]);
+        assert!(lib.earlier_projects("nope").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_renamed_project_is_not_an_earlier_project() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.save_note("m1", &MeetingMeta::default(), T0, &[seg(0, "hello")])
+            .unwrap();
+        lib.create_project("p1", "Acme", T0).unwrap();
+        lib.set_meeting_project("m1", Some("p1")).unwrap();
+        // The meeting was recorded under the project it is in.
+        lib.add_past_projects("m1", &["p1".into()]).unwrap();
+        assert!(lib.earlier_projects("m1").unwrap().is_empty());
+
+        // The items say "Acme". After the rename that is still this meeting's project.
+        lib.rename_project("p1", "Acme Corp").unwrap();
+        assert!(lib.earlier_projects("m1").unwrap().is_empty());
+
+        // Moved out later, the meeting names the project as its items do.
+        lib.set_meeting_project("m1", None).unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme"]);
+    }
+
+    #[test]
+    fn past_projects_are_noted_once_and_survive_a_re_save() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.save_note("m1", &MeetingMeta::default(), T0, &[seg(0, "hello")])
+            .unwrap();
+        lib.create_project("p1", "Acme", T0).unwrap();
+        lib.create_project("p2", "Globex", T0).unwrap();
+        // Recorded under two projects, then saved under none. A project that no longer exists is skipped.
+        lib.add_past_projects("m1", &["p1".into(), "gone".into(), "p1".into()])
+            .unwrap();
+        lib.add_past_projects("m1", &["p2".into(), "p1".into()])
+            .unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme", "Globex"]);
+
+        // Saving the same meeting again replaces its row; the projects stay.
+        lib.save_note("m1", &MeetingMeta::default(), T0, &[seg(0, "hello again")])
+            .unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme", "Globex"]);
+        // A deleted project keeps its name here: the items still carry it.
+        let root = tempfile::tempdir().unwrap();
+        lib.delete_project("p1", root.path()).unwrap();
+        assert_eq!(lib.earlier_projects("m1").unwrap(), ["Acme", "Globex"]);
+        // An unknown meeting is left alone.
+        lib.add_past_projects("nope", &["p2".into()]).unwrap();
+        assert!(lib.earlier_projects("nope").unwrap().is_empty());
     }
 
     #[test]

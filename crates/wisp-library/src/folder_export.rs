@@ -541,7 +541,8 @@ mod tests {
             lib.create_project("p", "Acme", 0).unwrap();
             lib.conn
                 .execute_batch(&format!(
-                    "{}PRAGMA user_version = 14;",
+                    "{}{}PRAGMA user_version = 14;",
+                    crate::store::DROP_V16,
                     crate::store::DROP_V15
                 ))
                 .unwrap();
@@ -551,7 +552,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert_eq!(lib.project_export_dir("p").unwrap(), None);
         assert!(lib.set_project_export_dir("p", Some("/tmp/acme")).unwrap());
         assert!(lib.export_files("m1").unwrap().is_empty());

@@ -13,7 +13,7 @@ use crate::retention::RetentionPolicy;
 use crate::Result;
 
 /// On-disk schema version, bumped on schema changes (drives migration via `PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Characters of transcript kept as a list preview.
 const PREVIEW_CHARS: usize = 160;
@@ -361,6 +361,20 @@ DROP TABLE export_file;
 ALTER TABLE project DROP COLUMN export_dir;
 ";
 
+/// Schema v16 — the projects a meeting has been under. A meeting's items are written while a project
+/// is selected, and they can use that project's name for the meeting's own customer or work. When
+/// the meeting is filed elsewhere later, a summary needs to know which name came from the earlier
+/// project. `past_projects` holds those projects as a JSON array of `{id, name}`, oldest first,
+/// each with its name at the time (see [`Library::add_past_projects`]).
+pub(crate) const SCHEMA_V16: &str = "\
+ALTER TABLE meeting ADD COLUMN past_projects TEXT NOT NULL DEFAULT '[]';
+";
+
+/// Undoes [`SCHEMA_V16`], for tests that rebuild an older database from a current one. Drop it
+/// first when stepping further back, newest schema first.
+#[cfg(test)]
+pub(crate) const DROP_V16: &str = "ALTER TABLE meeting DROP COLUMN past_projects;\n";
+
 /// Undoes [`SCHEMA_V13`], for tests that rebuild an older database from a current one.
 #[cfg(test)]
 pub(crate) const DROP_V13: &str = "\
@@ -440,7 +454,7 @@ impl Library {
             .pragma_query_value(None, "user_version", |r| r.get(0))?;
         // Each step commits with its version, so a failed step leaves the database at the previous
         // version rather than half-migrated (a re-run ALTER TABLE would fail on the duplicate column).
-        let steps: [(i64, &str); 15] = [
+        let steps: [(i64, &str); 16] = [
             (1, SCHEMA_V1),
             (2, SCHEMA_V2),
             (3, SCHEMA_V3),
@@ -456,6 +470,7 @@ impl Library {
             (13, SCHEMA_V13),
             (14, SCHEMA_V14),
             (15, SCHEMA_V15),
+            (16, SCHEMA_V16),
         ];
         for (step, sql) in steps {
             if version >= step {
@@ -476,9 +491,9 @@ impl Library {
     /// Persists a finished meeting — its metadata and finalized transcript segments — and indexes it
     /// for full-text search, in one transaction. `id` is caller-generated (the crate stays clock- and
     /// randomness-free) and `started_at_ms` is the session start in epoch milliseconds. Saving an
-    /// existing `id` replaces it, keeping its project. Partial and blank segments are skipped; the
-    /// duration is the latest segment end. The transcript expires `transcript_days` after
-    /// `started_at_ms`, per the library's [`RetentionPolicy`].
+    /// existing `id` replaces it, keeping its project and past projects. Partial and blank segments
+    /// are skipped; the duration is the latest segment end. The transcript expires `transcript_days`
+    /// after `started_at_ms`, per the library's [`RetentionPolicy`].
     pub fn save_note(
         &mut self,
         id: &str,
@@ -507,11 +522,17 @@ impl Library {
         let expires_at_ms = self.retention.transcript_expiry(started_at_ms);
 
         let tx = self.conn.transaction()?;
-        let (project_id, old_summary, type_id): (Option<String>, Option<String>, Option<String>) =
-            tx.query_row(
-                "SELECT project_id, summary, type_id FROM meeting WHERE id = ?1",
+        type Kept = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let (project_id, old_summary, type_id, past_projects): Kept = tx
+            .query_row(
+                "SELECT project_id, summary, type_id, past_projects FROM meeting WHERE id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .unwrap_or_default();
@@ -524,8 +545,8 @@ impl Library {
         tx.execute(
             "INSERT INTO meeting
                  (id, title, started_at_ms, duration_ms, language, engine, summary, segment_count,
-                  project_id, transcript_expires_at_ms, type_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  project_id, transcript_expires_at_ms, type_id, past_projects)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 id,
                 title,
@@ -538,6 +559,7 @@ impl Library {
                 project_id,
                 expires_at_ms,
                 type_id,
+                past_projects.unwrap_or_else(|| "[]".to_owned()),
             ],
         )?;
         insert_segments(&tx, id, &finals)?;

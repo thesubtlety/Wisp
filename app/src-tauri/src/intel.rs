@@ -51,6 +51,10 @@ pub(crate) struct IntelState {
     review_project: Mutex<Vec<FollowUp>>,
     /// The project of the current (or just-finished) live meeting.
     project: Mutex<Option<String>>,
+    /// The projects (ids) the current (or just-finished) live meeting has run under, in order. A
+    /// project's name is in the "About You" block of every pass, so the items can carry it. The
+    /// projects are saved with the items (see [`persist_parked`]).
+    recorded_under: Mutex<Vec<String>>,
     /// Screenshots attached to the current (or just-finished) live meeting.
     pub(crate) context: crate::context::ContextState,
 }
@@ -183,6 +187,22 @@ pub(crate) fn reset(state: &AppState) {
     if let Ok(mut finished) = state.intel.finished.lock() {
         *finished = None;
     }
+    if let Ok(mut projects) = state.intel.recorded_under.lock() {
+        projects.clear();
+    }
+}
+
+/// Notes that the live meeting runs under `project_id` from now on (see
+/// [`IntelState::recorded_under`]). Does nothing with no project.
+fn note_live_project(intel: &IntelState, project_id: Option<&str>) {
+    let Some(project) = project_id else {
+        return;
+    };
+    if let Ok(mut projects) = intel.recorded_under.lock() {
+        if !projects.iter().any(|p| p == project) {
+            projects.push(project.to_owned());
+        }
+    }
 }
 
 /// Resets intelligence when dropped, unless disarmed: a session start that fails after starting the
@@ -258,6 +278,7 @@ pub(crate) fn start(
     if let Ok(mut slot) = state.intel.project.lock() {
         slot.clone_from(&project_id);
     }
+    note_live_project(&state.intel, project_id.as_deref());
     let (meeting_type, chosen) = resolve_type(
         &state,
         picked_type.as_deref().filter(|t| !t.is_empty()),
@@ -334,6 +355,7 @@ pub(crate) fn intel_set_project(
     if let Ok(mut slot) = state.intel.project.lock() {
         slot.clone_from(&project_id);
     }
+    note_live_project(&state.intel, project_id.as_deref());
     crate::context::set_project(&app, project_id.clone());
     let memory = project_memory(&state, project_id.as_deref());
     let focus = about_you(&state, project_id.as_deref());
@@ -545,6 +567,16 @@ fn persist_parked(
         library
             .save_state_ops(meeting_id, &ops)
             .map_err(|e| e.to_string())?;
+        // The items go with the projects they were written under. The items are saved; a failure
+        // here only loses that record.
+        let projects = intel
+            .recorded_under
+            .lock()
+            .map(|projects| projects.clone())
+            .unwrap_or_default();
+        if let Err(e) = library.add_past_projects(meeting_id, &projects) {
+            eprintln!("wisp: saving the meeting's projects failed: {e}");
+        }
     }
 
     let entries = finished
@@ -1047,23 +1079,34 @@ pub(crate) async fn meeting_summarize(
         if meeting.live_items().is_empty() && lines.is_empty() {
             return Err("nothing to summarize: this meeting has no state or transcript".to_owned());
         }
-        let (title, sections) = {
+        let (title, sections, project, earlier_projects) = {
             let library = state
                 .library
                 .lock()
                 .map_err(|_| "library lock poisoned".to_owned())?;
-            let title = library
+            let note = library
                 .get_note(&id)
                 .map_err(|e| e.to_string())?
-                .map(|(note, _)| note.title)
-                .unwrap_or_default();
-            (title, saved_type_sections(&library, &id))
+                .map(|(note, _)| note);
+            let project = project_name(
+                &library,
+                note.as_ref().and_then(|note| note.project_id.as_deref()),
+            );
+            let earlier_projects = library.earlier_projects(&id).map_err(|e| e.to_string())?;
+            (
+                note.map(|note| note.title).unwrap_or_default(),
+                saved_type_sections(&library, &id),
+                project,
+                earlier_projects,
+            )
         };
         let meta = SummaryMeta {
             title,
             when: when.unwrap_or_default(),
             participants: participants(&lines),
             about: summary_about(&state, meeting_project(&state, &id).as_deref()),
+            project,
+            earlier_projects,
         };
         let context = summary_context(&meta, &meeting, &lines);
         let backend = crate::reasoning::backend_for(&state, Some(id.clone()));
@@ -2530,7 +2573,17 @@ mod tests {
         sorted.sort_by_key(|s| s.start);
         library.save_note("m1", &meta, 0, &sorted).unwrap();
 
+        // The live meeting ran under one project, then another, and was saved under the second.
+        library.create_project("p1", "Initech", 0).unwrap();
+        library.create_project("p2", "Globex", 0).unwrap();
+        library.set_meeting_project("m1", Some("p2")).unwrap();
+        note_live_project(&state_intel, Some("p1"));
+        note_live_project(&state_intel, None);
+        note_live_project(&state_intel, Some("p2"));
+        note_live_project(&state_intel, Some("p1"));
         persist_parked(&state_intel, &mut library, "m1", &retained).unwrap();
+        // Its items were written under both, so the first one is saved as an earlier project.
+        assert_eq!(library.earlier_projects("m1").unwrap(), ["Initech"]);
         let stored = library.state_ops("m1").unwrap();
         assert_eq!(stored.len(), 1);
         let op: ResolvedOp = serde_json::from_str(&stored[0].op).unwrap();
