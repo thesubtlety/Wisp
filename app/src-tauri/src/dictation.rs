@@ -514,8 +514,9 @@ fn start_dictation(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Stops capturing on key-up and pastes the text into the frontmost app. The batch decode runs on its
-/// own thread so the shortcut handler returns at once.
+/// Stops capturing on key-up and pastes the text into the frontmost app. The rest runs on its own
+/// thread so the shortcut handler returns at once: the batch decode, or the wait for the streaming
+/// recogniser's last words.
 fn finish_dictation(app: &AppHandle) {
     hide_indicator(app);
     let state = app.state::<AppState>();
@@ -525,12 +526,16 @@ fn finish_dictation(app: &AppHandle) {
 
     match dictation {
         Dictation::Streaming { session, buffer } => {
-            let _ = session.stop();
-            let text = buffer
-                .lock()
-                .map(|buffer| buffer.collect())
-                .unwrap_or_default();
-            paste(&text);
+            thread::spawn(move || {
+                // The recogniser's text trails the audio. Stopping the session waits for the words
+                // spoken just before the key came up, so they are in the buffer when it is read.
+                let _ = session.stop();
+                let text = buffer
+                    .lock()
+                    .map(|buffer| buffer.collect())
+                    .unwrap_or_default();
+                paste(&text);
+            });
         }
         Dictation::Batch { capture, model } => {
             let app = app.clone();

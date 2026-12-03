@@ -7,6 +7,10 @@
 // handle immediately and kicks the (async) setup — model install, analyzer start, result consumption —
 // onto a Task. `feed` yields audio into an AsyncStream the analyzer consumes; audio that arrives before
 // setup finishes is buffered briefly and flushed once the analyzer's audio format is known.
+//
+// Results trail the audio: a volatile result comes about once per second of audio. `finish` says that
+// the audio has ended. The analyzer then works through what it was given, the last results arrive, and
+// the `done` callback fires once after them. A caller that needs the last words waits for `done`.
 
 import AVFoundation
 import Foundation
@@ -22,6 +26,7 @@ public func wisp_applespeech_available() -> Bool {
 @available(macOS 26.0, *)
 final class WispSpeechSession {
     private let callback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void
+    private let done: @convention(c) (UnsafeMutableRawPointer?) -> Void
     private let ctx: UnsafeMutableRawPointer?
 
     private let transcriber: SpeechTranscriber
@@ -33,13 +38,22 @@ final class WispSpeechSession {
     private var analyzerFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
     private var pending: [(samples: [Float], rate: Double)] = []
+    /// Setup has asked for the analyzer's format, and the audio held until then was passed on.
+    private var formatResolved = false
+    /// The analyzer has its input sequence.
+    private var started = false
+    /// The caller said that the audio has ended (`finish`).
+    private var finishing = false
+    /// Guards `analyzerFormat`, `pending` and the three flags.
     private let lock = NSLock()
 
     init(locale: String,
          ctx: UnsafeMutableRawPointer?,
-         callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void) {
+         callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void,
+         done: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void) {
         self.ctx = ctx
         self.callback = callback
+        self.done = done
         // `.volatileResults` streams partial hypotheses as you speak; `.fastResults` biases the
         // transcriber toward low-latency emission over maximal accuracy — the right trade for a live
         // caption (the accuracy-first models are the other picker options).
@@ -66,6 +80,8 @@ final class WispSpeechSession {
                 let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [self.transcriber])
                 self.setFormat(format)
                 try await self.analyzer.start(inputSequence: self.inputStream)
+                // `finish` came before the analyzer had its input: finalize now that it has.
+                if self.markStarted() { self.finalize() }
                 for try await result in self.transcriber.results {
                     let text = String(result.text.characters)
                     text.withCString { cstr in self.callback(self.ctx, cstr, result.isFinal) }
@@ -73,16 +89,23 @@ final class WispSpeechSession {
             } catch {
                 "".withCString { cstr in self.callback(self.ctx, cstr, true) }
             }
+            // No result follows: the analyzer worked through its input, or the session failed.
+            self.done(self.ctx)
         }
     }
 
     private func setFormat(_ format: AVAudioFormat?) {
         lock.lock()
         analyzerFormat = format
+        formatResolved = true
         let held = pending
         pending.removeAll()
-        lock.unlock()
+        // Inside the lock, so a `feed` or `finish` that comes now waits until the held audio is in.
         for chunk in held { yield(chunk.samples, rate: chunk.rate) }
+        let endInput = finishing
+        lock.unlock()
+        // `finish` came while audio was still held: the input ends now that it was passed on.
+        if endInput { continuation.finish() }
     }
 
     func feed(_ samples: [Float], rate: Double) {
@@ -135,25 +158,57 @@ final class WispSpeechSession {
         return buf
     }
 
-    func stop() {
-        continuation.finish()
+    /// The audio has ended. The analyzer works through what it was given, the result loop in `begin`
+    /// delivers the last results and ends, and `begin` then calls `done`. Returns at once.
+    func finish() {
+        lock.lock()
+        if finishing {
+            lock.unlock()
+            return
+        }
+        finishing = true
+        let resolved = formatResolved
+        let started = self.started
+        lock.unlock()
+        // Before setup has the format, audio is still held back: `setFormat` ends the input after it.
+        if resolved { continuation.finish() }
+        // Before the analyzer has its input, `begin` finalizes it right after the start.
+        if started { finalize() }
+    }
+
+    /// Notes that the analyzer has its input. Returns whether `finish` was called before that.
+    private func markStarted() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        started = true
+        return finishing
+    }
+
+    private func finalize() {
         Task { [analyzer] in try? await analyzer.finalizeAndFinishThroughEndOfInput() }
+    }
+
+    /// Ends the session for a caller that does not wait for the last results.
+    func stop() {
+        finish()
     }
 }
 
 /// Starts a session for `locale` (BCP-47, e.g. "en-US"/"zh-CN"/"yue-Hant"); returns an opaque handle or
 /// null on an unsupported OS. `callback(ctx, text, isFinal)` fires for each partial/final result.
+/// `done(ctx)` fires once, after the last result.
 @_cdecl("wisp_applespeech_start")
 public func wisp_applespeech_start(
     _ locale: UnsafePointer<CChar>?,
     _ ctx: UnsafeMutableRawPointer?,
-    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void
+    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void,
+    _ done: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void
 ) -> UnsafeMutableRawPointer? {
     guard #available(macOS 26.0, *) else { return nil }
     let requested = locale.map { String(cString: $0) } ?? "en-US"
     // "auto" means "follow the system language" — resolve it to the host's current locale.
     let id = requested == "auto" ? Locale.current.identifier : requested
-    let session = WispSpeechSession(locale: id, ctx: ctx, callback: callback)
+    let session = WispSpeechSession(locale: id, ctx: ctx, callback: callback, done: done)
     session.begin()
     return Unmanaged.passRetained(session).toOpaque()
 }
@@ -164,6 +219,14 @@ public func wisp_applespeech_feed(_ handle: UnsafeMutableRawPointer?, _ samples:
     guard #available(macOS 26.0, *), let handle, let samples else { return }
     let session = Unmanaged<WispSpeechSession>.fromOpaque(handle).takeUnretainedValue()
     session.feed(Array(UnsafeBufferPointer(start: samples, count: count)), rate: rate)
+}
+
+/// Tells the session that the audio has ended. Returns at once. The results for the audio already fed
+/// still arrive through `callback`, and `done` fires after the last of them.
+@_cdecl("wisp_applespeech_finish")
+public func wisp_applespeech_finish(_ handle: UnsafeMutableRawPointer?) {
+    guard #available(macOS 26.0, *), let handle else { return }
+    Unmanaged<WispSpeechSession>.fromOpaque(handle).takeUnretainedValue().finish()
 }
 
 /// Stops the session and releases the handle.

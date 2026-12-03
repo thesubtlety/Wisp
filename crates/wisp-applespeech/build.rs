@@ -123,7 +123,8 @@ public func wisp_applespeech_available() -> Bool { false }
 public func wisp_applespeech_start(
     _ locale: UnsafePointer<CChar>?,
     _ ctx: UnsafeMutableRawPointer?,
-    _ callback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void
+    _ callback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void,
+    _ done: @convention(c) (UnsafeMutableRawPointer?) -> Void
 ) -> UnsafeMutableRawPointer? { nil }
 
 @_cdecl("wisp_applespeech_feed")
@@ -133,6 +134,9 @@ public func wisp_applespeech_feed(
     _ count: Int,
     _ rate: Double
 ) {}
+
+@_cdecl("wisp_applespeech_finish")
+public func wisp_applespeech_finish(_ handle: UnsafeMutableRawPointer?) {}
 
 @_cdecl("wisp_applespeech_stop")
 public func wisp_applespeech_stop(_ handle: UnsafeMutableRawPointer?) {}

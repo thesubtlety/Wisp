@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use wisp_audio::{Resampler, TARGET_SAMPLE_RATE};
 use wisp_core::audio::AudioSource;
 use wisp_core::denoise::Denoiser;
-use wisp_core::engine::StreamingAsrEngine;
+use wisp_core::engine::{StreamingAsrEngine, StreamingResult};
 use wisp_core::error::{Result, WispError};
 use wisp_core::transcript::{AudioSourceKind, SegmentStatus, TranscriptEvent, TranscriptSegment};
 
@@ -362,6 +362,9 @@ fn run_capture(
 /// All partials of one utterance share an id with the `Final` that closes it, so the UI updates a
 /// single row in place; the engine's own endpoint detection commits the utterance and advances to a
 /// fresh id and start time.
+///
+/// When the audio ends, the engine is asked for the results it still owes
+/// ([`StreamingAsrEngine::finish`]), and the utterance still open after that is closed as a `Final`.
 fn run_streaming(
     engine: &mut dyn StreamingAsrEngine,
     source: &mut dyn AudioSource,
@@ -373,19 +376,14 @@ fn run_streaming(
     // Most engines want 16 kHz; a cloud engine that accepts richer audio asks for more (e.g. 24 kHz),
     // so we resample each frame to the engine's own rate rather than always downsampling to 16 kHz.
     let rate = engine.input_sample_rate();
-    let mut id: u64 = 0;
-    let mut utterance_start: Option<Duration> = None;
     let mut resampler = Resampler::new(rate);
-    // The open utterance's latest partial, kept so stopping (or the source ending) mid-utterance
-    // promotes it to a `Final` instead of dropping the last words — a streaming engine commits text
-    // only on its own endpoint, which a stop pre-empts.
-    let mut pending_final: Option<TranscriptSegment> = None;
+    let mut segments = StreamingSegments::new(kind);
 
     while !stop.load(Ordering::Relaxed) {
         let Some(frame) = source.next_frame()? else {
             break;
         };
-        let start = *utterance_start.get_or_insert(frame.timestamp);
+        segments.audio(frame.timestamp, frame.timestamp + frame.duration());
 
         let mono = resampler.process(&frame);
         let mono = match &mut denoiser {
@@ -393,47 +391,88 @@ fn run_streaming(
             None => mono,
         };
 
-        let result = engine.accept_waveform(rate, &mono);
+        segments.emit(engine.accept_waveform(rate, &mono), sink);
+    }
 
+    // The audio has ended: a stop, or the source ran out. An engine whose text trails its audio has
+    // not reported the last words yet, so ask for them before the open utterance is closed.
+    for result in engine.finish() {
+        segments.emit(result, sink);
+    }
+    segments.close(sink);
+    Ok(())
+}
+
+/// Turns a streaming engine's results into transcript segments. All partials of one utterance share
+/// an id with the `Final` that closes it; the next utterance gets a fresh id and start time.
+struct StreamingSegments {
+    kind: AudioSourceKind,
+    id: u64,
+    /// Where the open utterance starts: the first audio after the last endpoint.
+    utterance_start: Option<Duration>,
+    /// Where the audio given to the engine so far ends.
+    audio_end: Duration,
+    /// The open utterance's latest partial. A streaming engine commits text only on its own endpoint,
+    /// so when the audio ends first, [`close`](Self::close) makes this the `Final` and the user's
+    /// last sentence is kept.
+    open: Option<TranscriptSegment>,
+}
+
+impl StreamingSegments {
+    fn new(kind: AudioSourceKind) -> Self {
+        Self {
+            kind,
+            id: 0,
+            utterance_start: None,
+            audio_end: Duration::ZERO,
+            open: None,
+        }
+    }
+
+    /// Notes that the engine is given audio from `start` to `end` next.
+    fn audio(&mut self, start: Duration, end: Duration) {
+        self.utterance_start.get_or_insert(start);
+        self.audio_end = end;
+    }
+
+    /// Forwards one engine result as a `Partial` or `Final` segment that ends where the audio does.
+    fn emit(&mut self, result: StreamingResult, sink: &mut EventSink) {
         // A dual-stream engine (cloud model session) may carry a parallel `aux` rendering (a
         // translation) that leads or lags the verbatim text, so emit when either side has content.
         let aux = result.aux.filter(|a| !a.is_empty());
         let emitted = !result.text.is_empty() || aux.is_some();
         if emitted {
-            let mut segment = TranscriptSegment::new(
-                id,
-                &result.text,
-                start..(frame.timestamp + frame.duration()),
-                kind,
-            )
-            .with_aux_text(aux);
+            let start = *self.utterance_start.get_or_insert(self.audio_end);
+            let mut segment =
+                TranscriptSegment::new(self.id, &result.text, start..self.audio_end, self.kind)
+                    .with_aux_text(aux);
             segment.status = if result.is_endpoint {
                 SegmentStatus::Final
             } else {
                 SegmentStatus::Partial
             };
-            // Hold the open partial so the post-loop flush can finalize it; a final closes it now.
-            pending_final = (!result.is_endpoint).then(|| segment.clone());
+            // Hold the open partial so `close` can finalize it; a final closes it now.
+            self.open = (!result.is_endpoint).then(|| segment.clone());
             sink(TranscriptEvent::Segment(segment));
         }
         if result.is_endpoint {
             // A committed utterance (one that produced text) advances to a fresh id; an empty
             // endpoint just resets the start so the next utterance reuses this id.
             if emitted {
-                id += 1;
+                self.id += 1;
             }
-            utterance_start = None;
-            pending_final = None;
+            self.utterance_start = None;
+            self.open = None;
         }
     }
 
-    // The loop exited mid-utterance (stop, or the source ended): promote the still-open partial to a
-    // `Final` so the user's last sentence survives even though the engine never endpointed it.
-    if let Some(mut segment) = pending_final {
-        segment.status = SegmentStatus::Final;
-        sink(TranscriptEvent::Segment(segment));
+    /// Closes the utterance still open when the audio ends: its latest partial becomes the `Final`.
+    fn close(&mut self, sink: &mut EventSink) {
+        if let Some(mut segment) = self.open.take() {
+            segment.status = SegmentStatus::Final;
+            sink(TranscriptEvent::Segment(segment));
+        }
     }
-    Ok(())
 }
 
 /// Trailing-window cap (seconds) for a live *partial* re-decode: bounds the per-partial cost on a long
@@ -992,6 +1031,75 @@ mod tests {
                 (0, "good morning".to_owned(), SegmentStatus::Final),
             ],
             "the open utterance's last partial is re-emitted as a Final (same id) when the stream ends"
+        );
+    }
+
+    #[test]
+    fn spawn_streaming_collects_what_the_engine_still_owes_when_the_stream_ends() {
+        use std::collections::VecDeque;
+        use wisp_core::engine::{StreamingAsrEngine, StreamingResult};
+        use wisp_core::transcript::SegmentStatus;
+
+        // An engine whose text trails its audio (Apple speech). When the audio stops it has reported
+        // only part of the sentence. `finish` hands over the rest: the end of that sentence, and the
+        // start of a next one that it did not close.
+        struct Trailing {
+            during: VecDeque<StreamingResult>,
+            owed: Vec<StreamingResult>,
+        }
+        impl StreamingAsrEngine for Trailing {
+            fn accept_waveform(&mut self, _rate: u32, _samples: &[f32]) -> StreamingResult {
+                self.during.pop_front().unwrap_or_default()
+            }
+            fn reset(&mut self) {}
+            fn finish(&mut self) -> Vec<StreamingResult> {
+                std::mem::take(&mut self.owed)
+            }
+        }
+
+        let frames = vec![frame(0.5, 0), frame(0.5, 100)];
+        let source: Box<dyn AudioSource> = Box::new(MockAudioSource::new(frames));
+        let engine = Trailing {
+            during: VecDeque::from(vec![StreamingResult::new("ask what you can do", false)]),
+            owed: vec![
+                StreamingResult::new("ask what you can do for your country.", true),
+                StreamingResult::new("thank", false),
+            ],
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Box::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let session = Session::spawn_streaming(
+            Box::new(engine),
+            source,
+            sink,
+            None,
+            AudioSourceKind::Microphone,
+        );
+        session.join().unwrap();
+
+        let segs: Vec<(u64, String, SegmentStatus)> = rx
+            .try_iter()
+            .map(|e| match e {
+                TranscriptEvent::Segment(s) => (s.id, s.text, s.status),
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                (0, "ask what you can do".to_owned(), SegmentStatus::Partial),
+                (
+                    0,
+                    "ask what you can do for your country.".to_owned(),
+                    SegmentStatus::Final
+                ),
+                (1, "thank".to_owned(), SegmentStatus::Partial),
+                (1, "thank".to_owned(), SegmentStatus::Final),
+            ],
+            "the owed final closes the open utterance with its full text, and the owed hypothesis is closed as the next one"
         );
     }
 

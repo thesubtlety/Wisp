@@ -179,6 +179,18 @@ pub trait StreamingAsrEngine: Send {
     /// Drops any in-progress hypothesis and starts a fresh utterance (e.g. on session restart).
     fn reset(&mut self);
 
+    /// Tells the engine that the audio has ended, and returns the results it still owes for the audio
+    /// it was given, in order. A result with `is_endpoint` closes an utterance. A last result without
+    /// it is the newest hypothesis of the utterance still open, which the caller closes.
+    ///
+    /// An engine that reports text some time after it hears the audio needs this: the caller stops
+    /// asking for results when the audio stops, so the words spoken last would be lost. The call may
+    /// block for a short, bounded time, and it is the last call the engine gets. Default: nothing is
+    /// owed, which is correct for an engine whose results keep up with its audio.
+    fn finish(&mut self) -> Vec<StreamingResult> {
+        Vec::new()
+    }
+
     /// Injects an authoritative text item into the session's context — e.g. the app's diarized,
     /// speaker-attributed transcript final — for engines that can be steered with text alongside audio.
     /// Default: no-op (most engines only consume audio).
