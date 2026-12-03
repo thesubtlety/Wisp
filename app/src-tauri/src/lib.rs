@@ -4704,6 +4704,7 @@ pub fn run() {
             intel::note_knowledge,
             intel::move_note_knowledge,
             intel::intel_set_project,
+            intel::intel_live_project,
             intel::intel_set_meeting_type,
             meeting_types::list_meeting_types,
             meeting_types::save_meeting_type,

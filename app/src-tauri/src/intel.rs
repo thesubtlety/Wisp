@@ -372,6 +372,13 @@ pub(crate) fn intel_set_project(
     })
 }
 
+/// The project of the live meeting, for a webview that loads while the meeting runs: its project
+/// picker starts empty.
+#[tauri::command]
+pub(crate) fn intel_live_project(state: State<'_, AppState>) -> Option<String> {
+    state.intel.project.lock().ok().and_then(|p| p.clone())
+}
+
 /// Switches the live meeting to meeting type `type_id` from the next pass on (an empty or missing id
 /// means the project's default, else General). Once switched, no type is suggested. Reports the type
 /// now in effect as an [`INTEL_EVENT`], and returns whether intelligence was running.

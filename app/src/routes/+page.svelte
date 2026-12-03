@@ -782,6 +782,8 @@
       if (await invoke<boolean>("session_running")) {
         await ensureListener();
         running = true;
+        // The picker starts empty on a page load: show the project the running meeting is under.
+        if (intelEnabled) selectProject((await invoke<string | null>("intel_live_project")) ?? "");
       }
     } catch {
       // best-effort; ignore
@@ -1011,6 +1013,7 @@
       }
       // The id this meeting will be saved under; the backend logs its AI calls under it.
       const nextMeetingId = crypto.randomUUID();
+      const startProject = intelEnabled && intel.projectId ? intel.projectId : null;
       const notice = await invoke<string | null>("start_session", {
         options: {
           engine: liveEngine,
@@ -1022,7 +1025,7 @@
           // during a live session — no need to have "armed" it before Start.
           assist: true,
           intel: intelEnabled,
-          projectId: intelEnabled && intel.projectId ? intel.projectId : null,
+          projectId: startProject,
           meetingTypeId: intelEnabled && intel.typePick ? intel.typePick : null,
           meetingLabel: i18n.t.library.newNoteTitle(new Date().toLocaleString()),
           meetingId: nextMeetingId,
@@ -1030,6 +1033,16 @@
       });
       liveNotice = notice ?? "";
       running = true;
+      // The picker stays usable while the session starts. A project picked in that time missed the
+      // start options, so move the live meeting to it now.
+      const pickedProject = intelEnabled && intel.projectId ? intel.projectId : null;
+      if (pickedProject !== startProject) {
+        try {
+          await invoke<boolean>("intel_set_project", { projectId: pickedProject });
+        } catch (e) {
+          error = String(e);
+        }
+      }
       // A new live session is a new library entry; stamp its id + start now (a re-save replaces it).
       meetingId = nextMeetingId;
       meetingStartedAt = Date.now();
@@ -1117,6 +1130,8 @@
         console.error("auto-save meeting failed", e);
       }
     }
+    // The project applied to this recording only: the next one starts with none.
+    selectProject("");
   }
 
   function clear() {

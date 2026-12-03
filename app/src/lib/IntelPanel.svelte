@@ -25,6 +25,7 @@
     proposeLearning,
     saveLearning,
     loadMemory,
+    shownProjectId,
     deleteMemory,
     liveExportTarget,
     importContext,
@@ -72,9 +73,9 @@
     intel.meetingTypes.find((t) => t.id === intel.liveType?.typeId)?.suggestedPrompts ?? [],
   );
   const projectName = $derived(intel.projects.find((p) => p.id === intel.savedProjectId)?.name ?? "");
-  // The State view shows the selected project's knowledge.
+  // The State view shows the knowledge of the meeting's project.
   $effect(() => {
-    if (intel.tab === "state" && intel.projectId) loadMemory();
+    if (intel.tab === "state" && shownProjectId()) loadMemory();
   });
 
   function reviewMarkdown(): string {
@@ -521,7 +522,7 @@
       {#if !intel.items.length}
         <p class="hint">{i18n.t.intel.stateEmpty}</p>
       {/if}
-      {#if intel.projectId && intel.memory.length}
+      {#if shownProjectId() && intel.memory.length}
         <section class="group">
           <h4>{i18n.t.intel.projectKnowledge}</h4>
           {#each intel.memory as m (m.id)}

@@ -254,14 +254,10 @@ export const intel = $state({
   reviewUnderstood: [] as { n: number; class: FollowUpClass }[],
   reviewApplied: null as null | number,
   projects: [] as Project[],
-  /** The project new meetings are filed under ("" for none). Persists per device. */
-  projectId: (() => {
-    try {
-      return localStorage.getItem("wisp.project") ?? "";
-    } catch {
-      return "";
-    }
-  })(),
+  /** The project the next (or current) recording is filed under ("" for none). It applies to one
+   *  recording: it is not remembered between launches, and it goes back to none when the recording
+   *  ends. */
+  projectId: "",
   /** The project the just-saved meeting was filed under. */
   savedProjectId: "",
   memory: [] as MemoryItem[],
@@ -546,14 +542,22 @@ export function dismissTypeGuess() {
   intel.typeGuess = null;
 }
 
-/** Chooses the project new meetings are filed under. */
+/** Chooses the project the next (or current) recording is filed under. */
 export function selectProject(id: string) {
   intel.projectId = id;
-  try {
-    localStorage.setItem("wisp.project", id);
-  } catch {
-    // per-device convenience only
-  }
+}
+
+// The selected project used to be remembered between launches. Drop the stored value.
+try {
+  localStorage.removeItem("wisp.project");
+} catch {
+  // nothing was stored
+}
+
+/** The project of the meeting on screen: the saved meeting's once it is saved, else the selected
+ *  one. The selection goes back to none when a recording ends, and the saved meeting keeps its own. */
+export function shownProjectId(): string {
+  return intel.savedMeetingId ? intel.savedProjectId : intel.projectId;
 }
 
 /** Creates a project and, unless `select` is false, selects it for new meetings. Returns an error
@@ -580,14 +584,15 @@ export async function renameProject(id: string, name: string): Promise<string> {
   }
 }
 
-/** Loads the selected project's accepted knowledge. */
+/** Loads the accepted knowledge of the project of the meeting on screen. */
 export async function loadMemory() {
-  if (!intel.projectId) {
+  const projectId = shownProjectId();
+  if (!projectId) {
     intel.memory = [];
     return;
   }
   try {
-    intel.memory = await invoke<MemoryItem[]>("list_project_memory", { projectId: intel.projectId });
+    intel.memory = await invoke<MemoryItem[]>("list_project_memory", { projectId });
   } catch {
     intel.memory = [];
   }
