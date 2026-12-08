@@ -15,6 +15,11 @@ sherpa-rs-sys = { version = "0.6.8", default-features = false }
 # Physical-core detection for the ASR thread count (pure Rust; no native lib linked).
 num_cpus = "1"
 
+# Reads the Apple Silicon performance-core count (sysctl) for the ASR thread count. Already in the
+# dependency tree through num_cpus.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["download-binaries"]
 # Download the prebuilt CPU sherpa-onnx + onnxruntime binaries — the fast default used on macOS,

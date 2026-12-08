@@ -44,9 +44,10 @@ pub struct LiveStream {
 }
 
 /// Bounds on how much captured audio to accumulate between provisional partial decodes. The actual
-/// interval *adapts to the engine's measured decode time*: a fast Mac gets snappier partials near
-/// the floor, a slow one backs off toward the ceiling so it never builds a backlog (stale partials
-/// are dropped regardless). [`PARTIAL_DEFAULT`] is used until the first decode is timed.
+/// interval *adapts to the engine's measured decode time* (see [`partial_target`]): a fast Mac gets
+/// snappier partials near the floor, a slow one backs off toward the ceiling so it never builds a
+/// backlog (stale partials are dropped regardless). [`PARTIAL_DEFAULT`] is used until the first
+/// decode is timed.
 const PARTIAL_FLOOR: Duration = Duration::from_millis(300);
 const PARTIAL_CEIL: Duration = Duration::from_millis(1_500);
 const PARTIAL_DEFAULT: Duration = Duration::from_millis(500);
@@ -502,14 +503,24 @@ fn cap_partial(mut utterance: Utterance, max_samples: usize, rate: u32) -> Utter
     utterance
 }
 
-/// The current partial cadence: the engine's last measured partial-decode time, clamped to the sane
-/// [`PARTIAL_FLOOR`]..=[`PARTIAL_CEIL`] bounds — so fast Macs emit partials more often and slow ones
-/// back off, but neither runs away.
+/// How many times the last partial's decode time to wait before the next partial. A partial
+/// re-decodes the open utterance, so waiting only one decode time kept the engine busy for the whole
+/// time anyone talked (about 10 cores on a 12-core Mac). Twice leaves it idle about half of that
+/// time while the gap stays under [`PARTIAL_CEIL`], and partials still refresh about every half
+/// second on such a Mac.
+const PARTIAL_GAP_FACTOR: u64 = 2;
+
+/// The current partial cadence: [`PARTIAL_GAP_FACTOR`] times the engine's last measured
+/// partial-decode time, clamped to the sane [`PARTIAL_FLOOR`]..=[`PARTIAL_CEIL`] bounds — so fast
+/// Macs emit partials more often and slow ones back off, but neither runs away.
 fn partial_target(decode_ms: &AtomicU64) -> Duration {
-    let ms = decode_ms.load(Ordering::Relaxed).clamp(
-        PARTIAL_FLOOR.as_millis() as u64,
-        PARTIAL_CEIL.as_millis() as u64,
-    );
+    let ms = decode_ms
+        .load(Ordering::Relaxed)
+        .saturating_mul(PARTIAL_GAP_FACTOR)
+        .clamp(
+            PARTIAL_FLOOR.as_millis() as u64,
+            PARTIAL_CEIL.as_millis() as u64,
+        );
     Duration::from_millis(ms)
 }
 
@@ -1294,8 +1305,9 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        // No transcribe thread here, so the decode time stays at the default (500 ms cadence).
-        let decode_ms = AtomicU64::new(PARTIAL_DEFAULT.as_millis() as u64);
+        // No transcribe thread here, so the decode time stays where it is set: 300 ms, which gives
+        // a 600 ms partial interval.
+        let decode_ms = AtomicU64::new(300);
         let next_id = AtomicU64::new(0);
         let stream = LiveStream {
             segmenter: Box::new(seg),
@@ -1331,13 +1343,14 @@ mod tests {
     }
 
     #[test]
-    fn partial_target_clamps_decode_time_to_bounds() {
+    fn partial_target_leaves_the_engine_idle_between_partials() {
         // A fast machine (decode under the floor) is held at the floor — no partial spam.
         assert_eq!(partial_target(&AtomicU64::new(50)), PARTIAL_FLOOR);
-        // A typical decode passes through unchanged.
+        // A typical decode waits twice its own time, so partials keep the engine busy for at most
+        // half of the time someone talks. Waiting only its own time kept it busy all of that time.
         assert_eq!(
             partial_target(&AtomicU64::new(420)),
-            Duration::from_millis(420)
+            Duration::from_millis(840)
         );
         // A slow machine (decode over the ceiling) is capped so it still tries periodically.
         assert_eq!(partial_target(&AtomicU64::new(9_000)), PARTIAL_CEIL);

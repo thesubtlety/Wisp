@@ -91,7 +91,7 @@ checksum = "170433209e817da6aae2c51aa0dd443009a613425dd041ebfb2492d1c4c11a25"
 
 [[package]]
 name = "app"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "libc",
  "objc2",
@@ -6816,6 +6816,7 @@ dependencies = [
 name = "wisp-engine-sherpa"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "num_cpus",
  "sherpa-rs",
  "sherpa-rs-sys",

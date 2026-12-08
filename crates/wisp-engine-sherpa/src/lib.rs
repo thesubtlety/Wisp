@@ -37,13 +37,38 @@ use wisp_core::transcript::{AudioSourceKind, TranscriptSegment};
 
 /// CPU worker threads for the sherpa engines — both SenseVoice and Whisper run on the CPU, and
 /// sherpa-rs otherwise defaults to 1 thread, which is far from real-time. Scales to the machine's
-/// physical cores via the shared policy (overridable with `WISP_ASR_THREADS`).
+/// performance cores on Apple Silicon, else its physical cores, via the shared policy (overridable
+/// with `WISP_ASR_THREADS`).
 fn asr_threads() -> i32 {
-    let n = wisp_core::perf::asr_threads(
-        std::env::var(wisp_core::perf::ASR_THREADS_ENV).ok(),
-        num_cpus::get_physical(),
-    );
+    let cores = wisp_core::perf::inference_cores(num_cpus::get_physical(), performance_cores());
+    let n =
+        wisp_core::perf::asr_threads(std::env::var(wisp_core::perf::ASR_THREADS_ENV).ok(), cores);
     i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+/// The number of performance cores, as macOS reports them on Apple Silicon (`hw.perflevel0` is the
+/// fastest core type). `None` where the machine does not report core types (Intel Macs, other OSes).
+#[cfg(target_os = "macos")]
+fn performance_cores() -> Option<usize> {
+    let mut count: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is a NUL-terminated C string, and `count`/`size` describe a valid buffer of
+    // the size the call may write; no new value is set.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.physicalcpu".as_ptr(),
+            (&mut count as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && count > 0).then_some(count as usize)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn performance_cores() -> Option<usize> {
+    None
 }
 
 /// Env var selecting the ONNX Runtime execution provider for every sherpa engine — e.g. `cpu`,
@@ -368,6 +393,8 @@ impl AsrEngine for ParakeetEngine {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    use super::performance_cores;
     use super::{
         parse_provider, strip_whisper_annotation, to_result, with_cpu_fallback,
         EXECUTION_PROVIDER_ENV,
@@ -422,6 +449,14 @@ mod tests {
     #[test]
     fn execution_provider_env_name_is_pinned() {
         assert_eq!(EXECUTION_PROVIDER_ENV, "WISP_ONNX_PROVIDER");
+    }
+
+    // Integration tier: reads the real machine's CPU layout (no audio, no model).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_silicon_reports_its_performance_cores() {
+        let performance = performance_cores().expect("Apple Silicon reports hw.perflevel0");
+        assert!(performance >= 1 && performance <= num_cpus::get_physical());
     }
 
     #[test]

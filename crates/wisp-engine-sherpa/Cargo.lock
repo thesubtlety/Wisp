@@ -1441,6 +1441,7 @@ name = "wisp-engine-sherpa"
 version = "0.0.0"
 dependencies = [
  "hound",
+ "libc",
  "num_cpus",
  "sherpa-rs",
  "sherpa-rs-sys",
