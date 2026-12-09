@@ -1118,11 +1118,12 @@
         }
         meetingTitle = "";
         titleIsSuggestion = false;
-        // With intelligence on, the meeting ends in a short review of its follow-ups.
+        // With intelligence on, the meeting ends on its Summary tab, one click from a summary. The
+        // review of its follow-ups is the next tab.
         if (intelEnabled) {
           intel.savedMeetingId = meetingId;
           intel.savedProjectId = intel.projectId;
-          intel.tab = "review";
+          intel.tab = "summary";
           liveIntelOpen = true;
           liveAssistOpen = false;
         }
