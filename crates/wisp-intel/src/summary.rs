@@ -72,6 +72,16 @@ Return only JSON that matches the supplied schema.
 
 tldr:
 Two or three sentences that explain the main subject and outcome.
+Name the most consequential point, even when it was only proposed.
+
+key_points:
+The most important things the meeting discussed, most important first, at most seven.
+- Judge importance by consequence: changes to scope, scale, cost, timeline, or who is affected come first.
+- Include proposals and changes under discussion, and say when they are not decided.
+- Use how long a point was discussed as a sign of its importance, but not the only one.
+- Give each point one or two sentences. Include the reason or the implication when the source states it.
+- Leave decisions and action items to their own lists, unless a decision is one of the most consequential points.
+- Exclude routine status updates and small talk.
 
 decisions:
 Settled decisions only. Include the reason when the source provides it.
@@ -150,6 +160,9 @@ pub struct SummaryContext {
 pub struct MeetingSummary {
     #[serde(default)]
     pub tldr: String,
+    /// The most important things discussed, decided or not (empty in summaries made before it).
+    #[serde(default)]
+    pub key_points: Vec<String>,
     #[serde(default)]
     pub decisions: Vec<String>,
     #[serde(default)]
@@ -358,9 +371,10 @@ pub fn summary_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["tldr", "decisions", "action_items", "open_questions"],
+        "required": ["tldr", "key_points", "decisions", "action_items", "open_questions"],
         "properties": {
             "tldr": {"type": "string"},
+            "key_points": list,
             "decisions": list,
             "action_items": {
                 "type": "array",
@@ -485,6 +499,7 @@ impl MeetingSummary {
                 let _ = writeln!(out, "- {l}");
             }
         };
+        section("Key points", clean(&self.key_points));
         for (heading, points) in extra {
             section(&heading, points);
         }
@@ -883,6 +898,50 @@ mod tests {
     }
 
     #[test]
+    fn key_points_come_right_after_the_tldr() {
+        let summary = parse_summary(json!({
+            "tldr": "The trial may open to all customers.",
+            "key_points": [
+                "Opening the trial to all customers was proposed; not decided. Support load would triple.",
+                " "
+            ],
+            "decisions": ["Keep the March date"],
+            "action_items": [],
+            "open_questions": [],
+            "sections": [{"heading": "Risks", "points": ["Support load"]}]
+        }))
+        .unwrap();
+        assert_eq!(
+            summary.to_markdown(),
+            "**TL;DR:** The trial may open to all customers.\n\
+             \n### Key points\n\n- Opening the trial to all customers was proposed; not decided. \
+             Support load would triple.\n\
+             \n### Risks\n\n- Support load\n\
+             \n### Decisions\n\n- Keep the March date\n"
+        );
+    }
+
+    #[test]
+    fn the_instructions_put_the_most_consequential_points_first() {
+        let ctx = SummaryContext {
+            text: "Meeting: Planning".into(),
+            from_transcript: false,
+        };
+        let instructions = summary_request(&ctx, Duration::from_secs(1)).instructions;
+        assert!(instructions
+            .contains("Name the most consequential point, even when it was only proposed."));
+        assert!(
+            instructions.contains("key_points:\nThe most important things the meeting discussed")
+        );
+        assert!(instructions.contains(
+            "Judge importance by consequence: changes to scope, scale, cost, timeline, or who is affected come first."
+        ));
+        assert!(instructions.contains(
+            "Include proposals and changes under discussion, and say when they are not decided."
+        ));
+    }
+
+    #[test]
     fn an_empty_or_malformed_summary_is_an_error() {
         assert!(parse_summary(json!({"tldr": " ", "decisions": []})).is_err());
         assert!(parse_summary(json!({"tldr": 3})).is_err());
@@ -893,9 +952,15 @@ mod tests {
         let s = summary_schema();
         assert_eq!(
             s["required"],
-            json!(["tldr", "decisions", "action_items", "open_questions"])
+            json!([
+                "tldr",
+                "key_points",
+                "decisions",
+                "action_items",
+                "open_questions"
+            ])
         );
-        assert_eq!(s["properties"].as_object().unwrap().len(), 4);
+        assert_eq!(s["properties"].as_object().unwrap().len(), 5);
         assert_eq!(
             s["properties"]["action_items"]["items"]["required"],
             json!(["who", "what", "due"])
