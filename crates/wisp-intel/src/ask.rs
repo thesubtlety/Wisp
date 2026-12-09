@@ -3,7 +3,8 @@
 //!
 //! [`prepare_ask`] builds the request and its evidence packet. [`ask`] runs it and checks every
 //! citation: IDs the model was given resolve to what they point at; anything else is dropped from
-//! the citation list and stripped from the answer text, so an answer never shows made-up evidence.
+//! the citation list, so an answer never shows made-up evidence. The answer text carries no IDs:
+//! the app lists the sources under it.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -34,10 +35,13 @@ had. Answer from the context only: the meeting state, the transcript lines and a
 
 Rules:
 - short: the answer in at most twelve words, for reading at a glance while still listening. \
-No evidence IDs in it. Example: \"Yes: Azure EU West, pending legal review.\"
+Example: \"Yes: Azure EU West, pending legal review.\"
 - answer: the full answer. Be brief and concrete. Plain words. No preamble.
-- Cite the evidence each claim rests on, inline, with its ID in square brackets exactly as shown: \
-[T12], [D17:C4], [M1:T221], or a state item id like [REQ-3]. List every ID you cite in evidence.
+- evidence: the ID of each piece of evidence a claim rests on, exactly as shown: T12, D17:C4, \
+M1:T221, or a state item id like REQ-3. Do not write evidence IDs in short or answer: the app lists \
+the sources under the answer.
+- Do not give clock times or timestamps unless the question asks when something was said or \
+happened. Then write the time plainly, like \"at 12:04\".
 - If the context does not answer the question, say so plainly and say what would. Do not fill gaps \
 from general knowledge; if you must, say it is not from the meeting.
 - Superseded and withdrawn items are history: say what changed rather than presenting them as \
@@ -96,7 +100,7 @@ pub struct AskAnswer {
     /// The answer in at most twelve words, shown first; see [`crate::headline`].
     #[serde(default)]
     pub short: String,
-    /// The answer, with unknown citations removed.
+    /// The answer, without evidence IDs: its sources are in `citations`.
     pub answer: String,
     /// Every valid citation, in the order first cited.
     pub citations: Vec<Citation>,
@@ -284,7 +288,8 @@ pub fn ask(
     Ok(check_answer(raw, &packet, input.state))
 }
 
-/// Resolves the cited IDs (listed and inline), strips unknown inline ones from the text.
+/// Resolves the cited IDs (listed and inline) and strips every inline ID from the text: the sources
+/// are listed under the answer, so IDs in it only get in the way of reading.
 fn check_answer(raw: RawAnswer, packet: &EvidencePacket, state: &MeetingState) -> AskAnswer {
     let inline = inline_ids(&raw.answer);
     let mut cited: Vec<String> = Vec::new();
@@ -317,12 +322,7 @@ fn check_answer(raw: RawAnswer, packet: &EvidencePacket, state: &MeetingState) -
             unknown.push(id);
         }
     }
-    let mut answer = raw.answer;
-    for id in &unknown {
-        answer = answer.replace(&format!(" [{id}]"), "");
-        answer = answer.replace(&format!("[{id}]"), "");
-    }
-    let answer = answer.trim().to_owned();
+    let answer = strip_ids(&raw.answer).trim().to_owned();
     AskAnswer {
         short: short_answer(&raw.short, &answer),
         answer,
@@ -644,8 +644,11 @@ mod tests {
             !out.grounded,
             "an unknown citation voids the grounded claim"
         );
-        assert!(out.answer.ends_with("They run 40 nodes."), "{}", out.answer);
-        assert!(!out.answer.contains("T99"));
+        assert_eq!(
+            out.answer,
+            "Not yet. They first promised Friday, then withdrew the date. Peak load sets cluster \
+             size. They run 40 nodes."
+        );
         assert_eq!(out.short, "Not yet: Friday promised, then withdrawn.");
 
         let t1 = &out.citations[0];
@@ -753,7 +756,51 @@ mod tests {
         assert_eq!(out.short, "No date yet.");
         assert_eq!(
             out.to_markdown(),
-            "No date yet [T3].\n\nSources:\n- [T3] This meeting 00:30, Them: Actually no date for the traffic numbers yet."
+            "No date yet.\n\nSources:\n- [T3] This meeting 00:30, Them: Actually no date for the traffic numbers yet."
+        );
+    }
+
+    #[test]
+    fn the_answer_shows_no_evidence_ids_and_keeps_them_as_sources() {
+        let (t, s) = (transcript(), state());
+        let backend = ScriptedBackend::named("scripted");
+        // Cited inline only, in a list, and next to ordinary brackets that must stay.
+        backend.push_ok(json!({
+            "short": "",
+            "answer": "They promised Friday [T1, T3] and later withdrew it [COM-2]. The [draft] plan stands.",
+            "evidence": [],
+            "grounded": true
+        }));
+        let out = ask(
+            &backend,
+            &CancelToken::new(),
+            &input("Did they commit?", &[], &t, &s, &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            out.answer,
+            "They promised Friday and later withdrew it. The [draft] plan stands."
+        );
+        let ids: Vec<&str> = out.citations.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["T1", "T3", "COM-2"],
+            "inline IDs still count as sources"
+        );
+        assert!(out.grounded);
+    }
+
+    #[test]
+    fn the_instructions_keep_ids_and_times_out_of_the_answer() {
+        assert!(INSTRUCTIONS.contains(
+            "Do not write evidence IDs in short or answer: the app lists the sources under the answer."
+        ));
+        assert!(INSTRUCTIONS.contains(
+            "Do not give clock times or timestamps unless the question asks when something was said or happened."
+        ));
+        assert!(
+            !INSTRUCTIONS.contains("inline"),
+            "nothing asks for inline citations"
         );
     }
 
