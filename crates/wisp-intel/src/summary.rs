@@ -14,8 +14,9 @@ use wisp_reasoning::{ReasoningRequest, TaskKind};
 use crate::evidence::TranscriptLine;
 use crate::model::{ItemKind, MeetingState, StateItem};
 
-/// Most characters of state items in the context.
-pub const STATE_CHARS: usize = 12_000;
+/// Most characters of state items in the context. Holds the whole state of most hour-long
+/// meetings; past it, the least discussed items are left out (see [`pick_within`]).
+pub const STATE_CHARS: usize = 24_000;
 /// Most characters of transcript in the fallback context: the end of the meeting.
 pub const TRANSCRIPT_CHARS: usize = 20_000;
 
@@ -37,7 +38,8 @@ const KIND_ORDER: [ItemKind; 13] = [
 ];
 
 const INSTRUCTIONS_STATE: &str = "Use the supplied meeting state. It lists what the meeting \
-recorded, one item per line as [kind] text (owner; due).";
+recorded, one item per line as [kind] text (owner; due; evidence: N). N is how many transcript \
+lines or documents the item rests on: a high N means it was discussed at length.";
 
 const INSTRUCTIONS_TRANSCRIPT: &str = "No meeting state exists. Summarize from the transcript \
 supplied below, which may contain only the end of the meeting.";
@@ -195,6 +197,7 @@ fn item_line(item: &StateItem) -> String {
     let extra: Vec<String> = [
         item.owner.as_deref().map(|o| format!("owner: {o}")),
         item.due.as_deref().map(|d| format!("due: {d}")),
+        Some(format!("evidence: {}", item.source_refs.len())),
     ]
     .into_iter()
     .flatten()
@@ -248,9 +251,32 @@ fn header(meta: &SummaryMeta, state: &MeetingState) -> String {
     out
 }
 
+/// Which `lines` (one per item of `items`, in kind order) fit in `budget` characters: all of them
+/// when they fit, else the most discussed items first (most evidence; ties keep kind order), each
+/// one that still fits. Facts come late in kind order but often carry what was discussed at length,
+/// so cutting by kind would drop them first.
+fn pick_within(items: &[&StateItem], lines: &[String], budget: usize) -> Vec<bool> {
+    let sizes: Vec<usize> = lines.iter().map(|l| l.chars().count()).collect();
+    if sizes.iter().sum::<usize>() <= budget {
+        return vec![true; lines.len()];
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(items[i].source_refs.len()));
+    let mut keep = vec![false; lines.len()];
+    let mut used = 0;
+    for i in order {
+        if used + sizes[i] <= budget {
+            used += sizes[i];
+            keep[i] = true;
+        }
+    }
+    keep
+}
+
 /// The context for a summary: the project's about block when there is one, the header (title,
-/// date, participants), then the live state items most summary-worthy first, capped at
-/// [`STATE_CHARS`]. With no state items, the last [`TRANSCRIPT_CHARS`] of the transcript instead.
+/// date, participants), then the live state items most summary-worthy first, within
+/// [`STATE_CHARS`] (see [`pick_within`]). With no state items, the last [`TRANSCRIPT_CHARS`] of the
+/// transcript instead.
 pub fn summary_context(
     meta: &SummaryMeta,
     state: &MeetingState,
@@ -267,20 +293,21 @@ pub fn summary_context(
     items.sort_by_key(|i| KIND_ORDER.iter().position(|k| *k == i.kind));
     if !items.is_empty() {
         text.push_str("\nMeeting state:\n");
-        let mut used = 0;
+        let lines: Vec<String> = items.iter().map(|i| item_line(i)).collect();
+        let keep = pick_within(&items, &lines, STATE_CHARS);
         let mut left_out = 0;
-        for item in &items {
-            let line = item_line(item);
-            let n = line.chars().count();
-            if used + n > STATE_CHARS {
+        for (line, kept) in lines.iter().zip(keep) {
+            if kept {
+                text.push_str(line);
+            } else {
                 left_out += 1;
-                continue;
             }
-            used += n;
-            text.push_str(&line);
         }
         if left_out > 0 {
-            let _ = writeln!(text, "({left_out} more items left out for length)");
+            let _ = writeln!(
+                text,
+                "({left_out} less-discussed items left out for length)"
+            );
         }
         return SummaryContext {
             text,
@@ -516,6 +543,17 @@ mod tests {
         }
     }
 
+    /// An item that rests on `refs` transcript lines: one discussed at length when `refs` is high.
+    fn add_discussed(seq: u64, kind: ItemKind, text: &str, refs: usize) -> AppliedOp {
+        let mut op = add(seq, kind, text, None, None);
+        if let ResolvedOp::Add { source_refs, .. } = &mut op.op {
+            *source_refs = (0..refs)
+                .map(|r| format!("Mm:T{}", seq * 100 + r as u64))
+                .collect();
+        }
+        op
+    }
+
     fn line(idx: i64, speaker: &str, text: &str) -> TranscriptLine {
         TranscriptLine {
             idx,
@@ -552,7 +590,7 @@ mod tests {
              Watch dates.\n\n\
              Meeting: Acme scoping\nWhen: Sept 26, 2026\nParticipants: You, Laurie\n\
              \nMeeting state:\n\
-             - [decision] Use OIDC\n"
+             - [decision] Use OIDC (evidence: 1)\n"
         );
     }
 
@@ -579,7 +617,7 @@ mod tests {
             "Meeting: Acme scoping\nWhen: Sept 26, 2026\nParticipants: You, Laurie\n\
              Filed under: no project\nRecorded under another project: Initech\n\
              \nMeeting state:\n\
-             - [fact] Initech has two offices\n"
+             - [fact] Initech has two offices (evidence: 1)\n"
         );
         // Recorded under Initech, now under Globex.
         let moved = SummaryMeta {
@@ -696,9 +734,9 @@ mod tests {
             ctx.text,
             "Meeting: Acme scoping\nWhen: Sept 26, 2026\nParticipants: You, Laurie, Sam\n\
              \nMeeting state:\n\
-             - [decision] Use OIDC\n\
-             - [commitment] Send traffic numbers (owner: Laurie; due: Friday)\n\
-             - [fact] Runs in Azure\n"
+             - [decision] Use OIDC (evidence: 1)\n\
+             - [commitment] Send traffic numbers (owner: Laurie; due: Friday; evidence: 1)\n\
+             - [fact] Runs in Azure (evidence: 1)\n"
         );
     }
 
@@ -746,15 +784,58 @@ mod tests {
 
     #[test]
     fn the_state_is_capped_and_says_what_it_left_out() {
+        assert_eq!(STATE_CHARS, 24_000);
         let long = "x".repeat(1000);
-        let ops: Vec<AppliedOp> = (0..20)
+        // Each line is 1,024 characters, so 23 fit.
+        let ops: Vec<AppliedOp> = (0..30)
             .map(|n| add(n, ItemKind::Fact, &long, None, None))
             .collect();
         let state = MeetingState::replay("m", &ops).unwrap();
         let ctx = summary_context(&meta(), &state, &[]);
         let state_part = ctx.text.split("Meeting state:\n").nth(1).unwrap();
         assert!(state_part.chars().count() <= STATE_CHARS + 60);
-        assert!(ctx.text.ends_with("(9 more items left out for length)\n"));
+        assert!(ctx
+            .text
+            .ends_with("(7 less-discussed items left out for length)\n"));
+    }
+
+    #[test]
+    fn when_items_must_be_left_out_the_least_discussed_go_first() {
+        // Decisions rank before facts, but a fact discussed at length must not be the one cut.
+        let long = "d".repeat(1000);
+        let mut ops: Vec<AppliedOp> = (0..30)
+            .map(|n| add_discussed(n, ItemKind::Decision, &format!("{n} {long}"), 1))
+            .collect();
+        ops.push(add_discussed(
+            30,
+            ItemKind::Fact,
+            "Trial moves to all customers",
+            7,
+        ));
+        let state = MeetingState::replay("m", &ops).unwrap();
+        let ctx = summary_context(&meta(), &state, &[]);
+
+        let fact = ctx
+            .text
+            .find("- [fact] Trial moves to all customers (evidence: 7)\n")
+            .expect("the most discussed item is kept");
+        let last_decision = ctx.text.rfind("- [decision] ").unwrap();
+        assert!(last_decision < fact, "kept items stay in kind order");
+        let kept = ctx.text.matches("- [decision] ").count();
+        assert!(kept < 30, "some decisions are left out");
+        assert!(ctx.text.ends_with(&format!(
+            "({} less-discussed items left out for length)\n",
+            30 - kept
+        )));
+    }
+
+    #[test]
+    fn the_instructions_explain_the_evidence_count() {
+        let state = MeetingState::replay("m", &[add(0, ItemKind::Fact, "x", None, None)]).unwrap();
+        let ctx = summary_context(&meta(), &state, &[]);
+        let instructions = summary_request(&ctx, Duration::from_secs(1)).instructions;
+        assert!(instructions.contains("(owner; due; evidence: N)"));
+        assert!(instructions.contains("a high N means it was discussed at length"));
     }
 
     #[test]
