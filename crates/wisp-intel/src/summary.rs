@@ -79,6 +79,10 @@ action_items:
 One combined list of commitments and agreed next steps.
 - Include each distinct action once.
 - Include only actions someone committed to or the meeting explicitly agreed.
+- Include only tangible actions: each has a clear point when it is done, such as something to send, write, build, fix, book, or schedule, or a named decision to make.
+- Exclude intentions to think about, consider, look into, explore, try, or keep an eye on something.
+- Exclude "discuss" or "talk about" unless a specific meeting or conversation was set.
+- Exclude offers to help, general availability, and things already done in the meeting.
 - Exclude suggestions, possible tasks, and actions you infer are useful.
 - Start "what" with a direct action verb.
 - Set "who" to the stated owner. Otherwise, use an empty string.
@@ -86,7 +90,7 @@ One combined list of commitments and agreed next steps.
 - Preserve conditions and dependencies stated for the action.
 - Combine repeated descriptions of the same action.
 - Keep separate actions when their owners, deadlines, or scope differ.
-- Retain every distinct agreed action. Do not impose an arbitrary item limit.
+- Retain every distinct action that meets this bar. Do not impose an arbitrary item limit.
 
 open_questions:
 Important questions that remain unanswered.
@@ -628,6 +632,24 @@ mod tests {
             assert!(instructions.contains("\"Recorded under another project\""));
             assert!(instructions.contains("do not write it in the summary"));
         }
+    }
+
+    #[test]
+    fn action_items_must_be_tangible() {
+        let state = MeetingState::replay("m", &[]).unwrap();
+        let ctx = summary_context(&meta(), &state, &[line(0, "You", "hello")]);
+        let instructions = summary_request(&ctx, Duration::from_secs(1)).instructions;
+        assert!(instructions
+            .contains("Include only tangible actions: each has a clear point when it is done"));
+        assert!(instructions.contains(
+            "Exclude intentions to think about, consider, look into, explore, try, or keep an eye on something."
+        ));
+        assert!(instructions.contains(
+            "Exclude \"discuss\" or \"talk about\" unless a specific meeting or conversation was set."
+        ));
+        assert!(instructions.contains(
+            "Exclude offers to help, general availability, and things already done in the meeting."
+        ));
     }
 
     #[test]
